@@ -1,0 +1,5 @@
+pyTelegramBotAPI
+duckdb
+flask
+requests
+google-auth
