@@ -23,7 +23,6 @@ def get_token():
         creds.refresh(Request())
     return creds.token
 
-# 'ronak_final' folder se saari parquet files ki IDs load karna
 file_map = {}
 
 def load_file_map():
@@ -115,19 +114,21 @@ def handle_search(message):
                     EXTRA_HTTP_HEADERS MAP {{'Authorization': 'Bearer {token}'}}
                 );
             """)
-            df = con.execute(f"""
+            cur = con.execute(f"""
                 SELECT *
                 FROM read_parquet('{url}')
                 WHERE CAST(mobile AS VARCHAR) IN ('{clean_num}', '{clean_num}.0', '91{clean_num}')
                 LIMIT 1
-            """).fetchdf()
+            """)
+            res = cur.fetchone()
+            cols = [desc[0] for desc in cur.description] if cur.description else []
 
         elapsed = time.time() - t0
-        if df.empty:
+        if not res:
             bot.edit_message_text(f"❌ Koi record nahi mila!\n⏱ Time: {elapsed:.2f}s", message.chat.id, wait_msg.message_id)
             return
 
-        row = df.iloc[0].to_dict()
+        row = dict(zip(cols, res))
         reply_text = (
             f"✅ Record mila! (⚡ {elapsed:.2f}s)\n"
             f"━━━━━━━━━━━━━━━━━━\n"
