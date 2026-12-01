@@ -1,5 +1,6 @@
 import os
 import re
+import html
 import time
 import threading
 from functools import lru_cache
@@ -7,7 +8,7 @@ from flask import Flask
 import telebot
 import duckdb
 
-# --- CONFIG (Render Environment Variables se aayega) ---
+# --- CONFIG ---
 BOT_TOKEN = os.environ.get("BOT_TOKEN")
 HF_TOKEN  = os.environ.get("HF_TOKEN")
 HF_USER   = os.environ.get("HF_USER", "ajju8756")
@@ -15,7 +16,7 @@ PORT      = int(os.environ.get("PORT", 10000))
 
 bot = telebot.TeleBot(BOT_TOKEN, parse_mode="HTML")
 
-# --- DUCKDB SETUP (1 baar initialize hoga) ---
+# --- DUCKDB SETUP ---
 con = duckdb.connect()
 con.execute("INSTALL httpfs; LOAD httpfs;")
 con.execute(f"CREATE OR REPLACE SECRET hf_secret (TYPE HUGGINGFACE, TOKEN '{HF_TOKEN}');")
@@ -24,12 +25,11 @@ con.execute("SET threads=2;")
 # --- FAST CACHED SEARCH ---
 @lru_cache(maxsize=2000)
 def search_mobile(clean_num: str):
-    d  = clean_num[0]      # '6', '7', '8', ya '9'
-    p3 = clean_num[:3]     # 3-digit (e.g. '635')
-    p2 = clean_num[:2]     # 2-digit fallback (e.g. '62')
+    d  = clean_num[0]
+    p3 = clean_num[:3]
+    p2 = clean_num[:2]
     repo = f"hf://datasets/{HF_USER}/db-{d}0s"
 
-    # Thread-safe cursor har request ke liye
     cur = con.cursor()
     for prefix in (p3, p2):
         url = f"{repo}/{prefix}.parquet"
@@ -54,15 +54,56 @@ def clean_number(text: str):
         return digits
     return None
 
+def clean_val(val, is_address=False) -> str:
+    s = str(val).strip()
+    if is_address:
+        # Address mein '!' ya '!!' ko clean comma mein badlo
+        s = re.sub(r"!+", ", ", s)
+        s = re.sub(r"\s*,\s*", ", ", s).strip(", ")
+    return html.escape(s)
+
 def format_results(num: str, results: list, elapsed: float) -> str:
-    lines = [f"🔍 <b>Results for:</b> <code>{num}</code> ({elapsed:.2f}s)\n"]
+    # Proper order aur icons
+    FIELD_MAP = [
+        ("mobile",  "📱 Mobile"),
+        ("name",    "👤 Name"),
+        ("fname",   "👨 Father's Name"),
+        ("id",      "🆔 ID"),
+        ("alt",     "📞 Alt Number"),
+        ("email",   "📧 Email"),
+        ("circle",  "📍 Circle"),
+        ("address", "🏠 Address"),
+    ]
+    IGNORE_KEYS = {"_id", "p3", "prefix"}
+
+    lines = [f"🔍 <b>Search Result:</b> <code>{num}</code> <i>({elapsed:.2f}s)</i>\n"]
+
     for idx, row in enumerate(results, 1):
-        lines.append(f"<b>━━ Record #{idx} ━━</b>")
+        lines.append(f"<b>━━━ Record #{idx} ━━━</b>")
+        shown = set()
+
+        # Pehle fixed order wale fields dikhao
+        for key, label in FIELD_MAP:
+            val = row.get(key)
+            if val is not None and str(val).strip() not in ("", "None", "nan", "NULL"):
+                cval = clean_val(val, is_address=(key in ("address", "circle")))
+                lines.append(f"• <b>{label}:</b> <code>{cval}</code>")
+                shown.add(key)
+
+        # Agar koi extra column ho toh neeche add kar do
         for k, v in row.items():
+            if k in shown or k in IGNORE_KEYS:
+                continue
             if v is not None and str(v).strip() not in ("", "None", "nan", "NULL"):
-                lines.append(f"<b>{k.capitalize()}:</b> <code>{v}</code>")
+                lines.append(f"• <b>{html.escape(k.capitalize())}:</b> <code>{clean_val(v)}</code>")
+
         lines.append("")
-    return "\n".join(lines)
+
+    text = "\n".join(lines).strip()
+    # Telegram 4096 char limit safety
+    if len(text) > 4000:
+        text = text[:3990] + "\n..."
+    return text
 
 # --- TELEGRAM HANDLERS ---
 @bot.message_handler(commands=["start", "help"])
@@ -92,12 +133,12 @@ def handle_search(message):
         if results:
             reply_text = format_results(num, results, elapsed)
         else:
-            reply_text = f"❌ <code>{num}</code> ka koi record nahi mila ({elapsed:.2f}s)."
+            reply_text = f"❌ <code>{num}</code> ka koi record nahi mila <i>({elapsed:.2f}s)</i>."
         bot.edit_message_text(reply_text, chat_id=message.chat.id, message_id=wait_msg.message_id)
     except Exception as e:
-        bot.edit_message_text(f"⚠️ Error: {e}", chat_id=message.chat.id, message_id=wait_msg.message_id)
+        bot.edit_message_text(f"⚠️ Error: {html.escape(str(e))}", chat_id=message.chat.id, message_id=wait_msg.message_id)
 
-# --- FLASK KEEP-ALIVE (Render Free Tier ke liye) ---
+# --- FLASK KEEP-ALIVE ---
 app = Flask(__name__)
 
 @app.route("/")
