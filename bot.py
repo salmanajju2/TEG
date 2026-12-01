@@ -1,164 +1,113 @@
-import os, re, json, time, threading
-import requests
-import duckdb
-import telebot
+import os
+import re
+import time
+import threading
+from functools import lru_cache
 from flask import Flask
-from google.oauth2 import service_account
-from google.auth.transport.requests import Request
+import telebot
+import duckdb
 
-# Render Environment Variables
-BOT_TOKEN = os.environ.get("BOT_TOKEN", "8542124100:AAHrLvvHEqzW5l4NhRh97R-9ELTkV3x82to")
-FOLDER_ID = os.environ.get("FOLDER_ID", "1CUNZBmiK7DuKrcyC_Fl_WMMcfg2KoMLB")
-GOOGLE_CREDS_JSON = os.environ.get("GOOGLE_CREDS_JSON", "")
+# --- CONFIG (Render Environment Variables se aayega) ---
+BOT_TOKEN = os.environ.get("BOT_TOKEN")
+HF_TOKEN  = os.environ.get("HF_TOKEN")
+HF_USER   = os.environ.get("HF_USER", "ajju8756")
+PORT      = int(os.environ.get("PORT", 10000))
 
-# Google Service Account Auth
-creds_dict = json.loads(GOOGLE_CREDS_JSON)
-creds = service_account.Credentials.from_service_account_info(
-    creds_dict,
-    scopes=["https://www.googleapis.com/auth/drive.readonly"]
-)
+bot = telebot.TeleBot(BOT_TOKEN, parse_mode="HTML")
 
-def get_token():
-    if not creds.valid:
-        creds.refresh(Request())
-    return creds.token
-
-file_map = {}
-
-def load_file_map():
-    global file_map
-    token = get_token()
-    page_token = None
-    temp_map = {}
-    while True:
-        params = {
-            "q": f"'{FOLDER_ID}' in parents and trashed = false",
-            "fields": "nextPageToken, files(id, name)",
-            "pageSize": 1000
-        }
-        if page_token:
-            params["pageToken"] = page_token
-        r = requests.get(
-            "https://www.googleapis.com/drive/v3/files",
-            headers={"Authorization": f"Bearer {token}"},
-            params=params,
-            timeout=30
-        ).json()
-        for f in r.get("files", []):
-            if f["name"].endswith(".parquet"):
-                prefix = f["name"].replace(".parquet", "")
-                temp_map[prefix] = f["id"]
-        page_token = r.get("nextPageToken")
-        if not page_token:
-            break
-    file_map = temp_map
-    print(f"✅ Loaded {len(file_map)} parquet files from Google Drive.", flush=True)
-
-# DuckDB Setup (Render 512MB RAM safe)
+# --- DUCKDB SETUP (1 baar initialize hoga) ---
 con = duckdb.connect()
 con.execute("INSTALL httpfs; LOAD httpfs;")
-con.execute("SET memory_limit='350MB';")
-con.execute("SET threads=1;")
-db_lock = threading.Lock()
+con.execute(f"CREATE OR REPLACE SECRET hf_secret (TYPE HUGGINGFACE, TOKEN '{HF_TOKEN}');")
+con.execute("SET threads=2;")
 
-bot = telebot.TeleBot(BOT_TOKEN, threaded=True)
+# --- FAST CACHED SEARCH ---
+@lru_cache(maxsize=2000)
+def search_mobile(clean_num: str):
+    d  = clean_num[0]      # '6', '7', '8', ya '9'
+    p3 = clean_num[:3]     # 3-digit (e.g. '635')
+    p2 = clean_num[:2]     # 2-digit fallback (e.g. '62')
+    repo = f"hf://datasets/{HF_USER}/db-{d}0s"
 
-def clean_val(v):
-    if v is None or str(v).strip().lower() in ("none", "nan", ""):
-        return "N/A"
-    return re.sub(r'\.0$', '', str(v).strip())
+    # Thread-safe cursor har request ke liye
+    cur = con.cursor()
+    for prefix in (p3, p2):
+        url = f"{repo}/{prefix}.parquet"
+        try:
+            cur.execute(
+                f"SELECT * FROM read_parquet('{url}') WHERE mobile = ? LIMIT 5",
+                [clean_num]
+            )
+            cols = [desc[0] for desc in cur.description]
+            rows = cur.fetchall()
+            if rows:
+                return [dict(zip(cols, r)) for r in rows]
+        except Exception:
+            continue
+    return []
 
-@bot.message_handler(commands=['start', 'help'])
+def clean_number(text: str):
+    digits = re.sub(r"[^0-9]", "", text)
+    if len(digits) == 12 and digits.startswith("91"):
+        digits = digits[2:]
+    if len(digits) == 10 and digits[0] in ("6", "7", "8", "9"):
+        return digits
+    return None
+
+def format_results(num: str, results: list, elapsed: float) -> str:
+    lines = [f"🔍 <b>Results for:</b> <code>{num}</code> ({elapsed:.2f}s)\n"]
+    for idx, row in enumerate(results, 1):
+        lines.append(f"<b>━━ Record #{idx} ━━</b>")
+        for k, v in row.items():
+            if v is not None and str(v).strip() not in ("", "None", "nan", "NULL"):
+                lines.append(f"<b>{k.capitalize()}:</b> <code>{v}</code>")
+        lines.append("")
+    return "\n".join(lines)
+
+# --- TELEGRAM HANDLERS ---
+@bot.message_handler(commands=["start", "help"])
 def send_welcome(message):
     bot.reply_to(
         message,
-        "⚡ **24/7 Mobile Search Bot Ready!**\n\nKoi bhi 10-digit mobile number bhejein.",
-        parse_mode="Markdown"
+        "👋 <b>Welcome!</b>\nKoi bhi 10-digit Indian mobile number bhejein (6, 7, 8, ya 9 se shuru hone wala)."
     )
 
-@bot.message_handler(commands=['refresh'])
-def refresh_files(message):
-    load_file_map()
-    bot.reply_to(message, f"🔄 Refreshed! Total files: {len(file_map)}")
+@bot.message_handler(commands=["clearcache"])
+def clear_cache(message):
+    search_mobile.cache_clear()
+    bot.reply_to(message, "✅ Cache clear ho gaya!")
 
 @bot.message_handler(func=lambda m: True)
 def handle_search(message):
-    raw_text = (message.text or "").strip()
-    clean_num = re.sub(r'\D', '', raw_text)
-    if len(clean_num) == 12 and clean_num.startswith('91'):
-        clean_num = clean_num[2:]
-
-    if len(clean_num) != 10:
-        bot.reply_to(message, "❌ Kripya sahi 10-digit mobile number bhejein.")
+    num = clean_number(message.text or "")
+    if not num:
+        bot.reply_to(message, "⚠️ Sahi 10-digit mobile number bhejein.")
         return
 
-    prefix = clean_num[:2]
-    if prefix not in file_map:
-        load_file_map()
-        if prefix not in file_map:
-            bot.reply_to(message, f"⚠️ Series {prefix} ka data abhi ready nahi hai.")
-            return
-
-    wait_msg = bot.reply_to(message, f"🔍 {clean_num} search ho raha hai...")
+    wait_msg = bot.reply_to(message, f"⏳ Searching <code>{num}</code>...")
     t0 = time.time()
-
     try:
-        file_id = file_map[prefix]
-        token = get_token()
-        url = f"https://www.googleapis.com/drive/v3/files/{file_id}?alt=media"
-
-        with db_lock:
-            con.execute(f"""
-                CREATE OR REPLACE SECRET gdrive_auth (
-                    TYPE HTTP,
-                    EXTRA_HTTP_HEADERS MAP {{'Authorization': 'Bearer {token}'}}
-                );
-            """)
-            cur = con.execute(f"""
-                SELECT *
-                FROM read_parquet('{url}')
-                WHERE CAST(mobile AS VARCHAR) IN ('{clean_num}', '{clean_num}.0', '91{clean_num}')
-                LIMIT 1
-            """)
-            res = cur.fetchone()
-            cols = [desc[0] for desc in cur.description] if cur.description else []
-
+        results = search_mobile(num)
         elapsed = time.time() - t0
-        if not res:
-            bot.edit_message_text(f"❌ Koi record nahi mila!\n⏱ Time: {elapsed:.2f}s", message.chat.id, wait_msg.message_id)
-            return
-
-        row = dict(zip(cols, res))
-        reply_text = (
-            f"✅ Record mila! (⚡ {elapsed:.2f}s)\n"
-            f"━━━━━━━━━━━━━━━━━━\n"
-            f"📱 Mobile  : {clean_val(row.get('mobile'))}\n"
-            f"👤 Name    : {clean_val(row.get('name'))}\n"
-            f"👨 Father  : {clean_val(row.get('fname'))}\n"
-            f"🏠 Address : {clean_val(row.get('address'))}\n"
-            f"📞 Alt Num : {clean_val(row.get('alt'))}\n"
-            f"🌐 Circle  : {clean_val(row.get('circle'))}\n"
-            f"🆔 ID      : {clean_val(row.get('id'))}\n"
-            f"📧 Email   : {clean_val(row.get('email'))}"
-        )
-        bot.edit_message_text(reply_text, message.chat.id, wait_msg.message_id)
-
+        if results:
+            reply_text = format_results(num, results, elapsed)
+        else:
+            reply_text = f"❌ <code>{num}</code> ka koi record nahi mila ({elapsed:.2f}s)."
+        bot.edit_message_text(reply_text, chat_id=message.chat.id, message_id=wait_msg.message_id)
     except Exception as e:
-        bot.edit_message_text(f"⚠️ Error: {str(e)[:200]}", message.chat.id, wait_msg.message_id)
+        bot.edit_message_text(f"⚠️ Error: {e}", chat_id=message.chat.id, message_id=wait_msg.message_id)
 
-# Flask Keep-Alive Server
+# --- FLASK KEEP-ALIVE (Render Free Tier ke liye) ---
 app = Flask(__name__)
 
-@app.route('/')
+@app.route("/")
 def home():
-    return "Bot is Live!", 200
+    return "Bot is running!", 200
 
-def run_bot():
-    load_file_map()
-    print("🤖 Telegram Bot Polling Started...", flush=True)
-    bot.infinity_polling(timeout=60, long_polling_timeout=60)
+def run_web():
+    app.run(host="0.0.0.0", port=PORT)
 
 if __name__ == "__main__":
-    threading.Thread(target=run_bot, daemon=True).start()
-    port = int(os.environ.get("PORT", 10000))
-    app.run(host="0.0.0.0", port=port)
+    threading.Thread(target=run_web, daemon=True).start()
+    print("🤖 Bot started with Hugging Face + DuckDB...", flush=True)
+    bot.infinity_polling(timeout=30, long_polling_timeout=25)
