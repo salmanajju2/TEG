@@ -8,18 +8,33 @@ from flask import Flask
 import telebot
 import duckdb
 
-# --- CONFIG ---
-BOT_TOKEN = os.environ.get("BOT_TOKEN")
-HF_TOKEN  = os.environ.get("HF_TOKEN")
-HF_USER   = os.environ.get("HF_USER", "ajju8756")
-PORT      = int(os.environ.get("PORT", 10000))
+# --- CONFIG (Sirf Render Environment Variables se aayega) ---
+BOT_TOKEN  = os.environ.get("BOT_TOKEN")
+HF_TOKEN   = os.environ.get("HF_TOKEN")
+HF_USER    = os.environ.get("HF_USER")
+HF_TOKEN_2 = os.environ.get("HF_TOKEN_2")
+HF_USER_2  = os.environ.get("HF_USER_2")
+PORT       = int(os.environ.get("PORT", 10000))
 
 bot = telebot.TeleBot(BOT_TOKEN, parse_mode="HTML")
 
-# --- DUCKDB SETUP ---
+# --- DUCKDB SETUP (2 Accounts with SCOPE) ---
 con = duckdb.connect()
 con.execute("INSTALL httpfs; LOAD httpfs;")
-con.execute(f"CREATE OR REPLACE SECRET hf_secret (TYPE HUGGINGFACE, TOKEN '{HF_TOKEN}');")
+con.execute(f"""
+    CREATE OR REPLACE SECRET hf_secret_1 (
+        TYPE HUGGINGFACE,
+        TOKEN '{HF_TOKEN}',
+        SCOPE 'hf://datasets/{HF_USER}'
+    );
+""")
+con.execute(f"""
+    CREATE OR REPLACE SECRET hf_secret_2 (
+        TYPE HUGGINGFACE,
+        TOKEN '{HF_TOKEN_2}',
+        SCOPE 'hf://datasets/{HF_USER_2}'
+    );
+""")
 con.execute("SET threads=2;")
 
 # --- FAST CACHED SEARCH ---
@@ -28,7 +43,9 @@ def search_mobile(clean_num: str):
     d  = clean_num[0]
     p3 = clean_num[:3]
     p2 = clean_num[:2]
-    repo = f"hf://datasets/{HF_USER}/db-{d}0s"
+
+    owner = HF_USER_2 if d == "9" else HF_USER
+    repo  = f"hf://datasets/{owner}/db-{d}0s"
 
     cur = con.cursor()
     for prefix in (p3, p2):
@@ -57,13 +74,11 @@ def clean_number(text: str):
 def clean_val(val, is_address=False) -> str:
     s = str(val).strip()
     if is_address:
-        # Address mein '!' ya '!!' ko clean comma mein badlo
         s = re.sub(r"!+", ", ", s)
         s = re.sub(r"\s*,\s*", ", ", s).strip(", ")
     return html.escape(s)
 
 def format_results(num: str, results: list, elapsed: float) -> str:
-    # Proper order aur icons
     FIELD_MAP = [
         ("mobile",  "📱 Mobile"),
         ("name",    "👤 Name"),
@@ -82,7 +97,6 @@ def format_results(num: str, results: list, elapsed: float) -> str:
         lines.append(f"<b>━━━ Record #{idx} ━━━</b>")
         shown = set()
 
-        # Pehle fixed order wale fields dikhao
         for key, label in FIELD_MAP:
             val = row.get(key)
             if val is not None and str(val).strip() not in ("", "None", "nan", "NULL"):
@@ -90,7 +104,6 @@ def format_results(num: str, results: list, elapsed: float) -> str:
                 lines.append(f"• <b>{label}:</b> <code>{cval}</code>")
                 shown.add(key)
 
-        # Agar koi extra column ho toh neeche add kar do
         for k, v in row.items():
             if k in shown or k in IGNORE_KEYS:
                 continue
@@ -100,7 +113,6 @@ def format_results(num: str, results: list, elapsed: float) -> str:
         lines.append("")
 
     text = "\n".join(lines).strip()
-    # Telegram 4096 char limit safety
     if len(text) > 4000:
         text = text[:3990] + "\n..."
     return text
@@ -150,5 +162,5 @@ def run_web():
 
 if __name__ == "__main__":
     threading.Thread(target=run_web, daemon=True).start()
-    print("🤖 Bot started with Hugging Face + DuckDB...", flush=True)
+    print("🤖 Bot started with 2x Hugging Face + DuckDB...", flush=True)
     bot.infinity_polling(timeout=30, long_polling_timeout=25)
