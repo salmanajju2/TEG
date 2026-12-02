@@ -8,7 +8,7 @@ from flask import Flask
 import telebot
 import duckdb
 
-# --- CONFIG (Sirf Render Environment Variables se aayega) ---
+# --- CONFIG (Render Environment Variables) ---
 BOT_TOKEN  = os.environ.get("BOT_TOKEN")
 HF_TOKEN   = os.environ.get("HF_TOKEN")
 HF_USER    = os.environ.get("HF_USER")
@@ -21,20 +21,25 @@ bot = telebot.TeleBot(BOT_TOKEN, parse_mode="HTML")
 # --- DUCKDB SETUP (2 Accounts with SCOPE) ---
 con = duckdb.connect()
 con.execute("INSTALL httpfs; LOAD httpfs;")
-con.execute(f"""
-    CREATE OR REPLACE SECRET hf_secret_1 (
-        TYPE HUGGINGFACE,
-        TOKEN '{HF_TOKEN}',
-        SCOPE 'hf://datasets/{HF_USER}'
-    );
-""")
-con.execute(f"""
-    CREATE OR REPLACE SECRET hf_secret_2 (
-        TYPE HUGGINGFACE,
-        TOKEN '{HF_TOKEN_2}',
-        SCOPE 'hf://datasets/{HF_USER_2}'
-    );
-""")
+
+if HF_TOKEN and HF_USER:
+    con.execute(f"""
+        CREATE OR REPLACE SECRET hf_secret_1 (
+            TYPE HUGGINGFACE,
+            TOKEN '{HF_TOKEN}',
+            SCOPE 'hf://datasets/{HF_USER}'
+        );
+    """)
+
+if HF_TOKEN_2 and HF_USER_2:
+    con.execute(f"""
+        CREATE OR REPLACE SECRET hf_secret_2 (
+            TYPE HUGGINGFACE,
+            TOKEN '{HF_TOKEN_2}',
+            SCOPE 'hf://datasets/{HF_USER_2}'
+        );
+    """)
+
 con.execute("SET threads=2;")
 
 # --- FAST CACHED SEARCH ---
@@ -44,30 +49,43 @@ def search_mobile(clean_num: str):
     p3 = clean_num[:3]
     p2 = clean_num[:2]
 
-    owner = HF_USER_2 if d == "9" else HF_USER
-    repo  = f"hf://datasets/{owner}/db-{d}0s"
+    is_acc2 = d in ("1", "2", "3", "4", "5", "9")
+    owner   = HF_USER_2 if is_acc2 else HF_USER
+    if not owner:
+        raise RuntimeError(f"Render Environment mein {'HF_USER_2' if is_acc2 else 'HF_USER'} set nahi hai!")
+
+    repo = f"hf://datasets/{owner}/db-{d}0s"
+    last_error = None
 
     cur = con.cursor()
     for prefix in (p3, p2):
         url = f"{repo}/{prefix}.parquet"
         try:
             cur.execute(
-                f"SELECT * FROM read_parquet('{url}') WHERE mobile = ? LIMIT 5",
-                [clean_num]
+                f"SELECT * FROM read_parquet('{url}') WHERE mobile IN (?, ?) LIMIT 5",
+                [clean_num, "91" + clean_num]
             )
             cols = [desc[0] for desc in cur.description]
             rows = cur.fetchall()
             if rows:
                 return [dict(zip(cols, r)) for r in rows]
-        except Exception:
+            last_error = None
+        except Exception as e:
+            last_error = str(e)
             continue
+
+    if last_error:
+        if "401" in last_error or "403" in last_error:
+            raise RuntimeError(f"HF Token invalid/expired hai ({owner}) — Render Environment update karein.")
+        if "404" in last_error:
+            raise RuntimeError(f"File {p3}.parquet {owner}/db-{d}0s mein nahi mili.")
     return []
 
 def clean_number(text: str):
     digits = re.sub(r"[^0-9]", "", text)
     if len(digits) == 12 and digits.startswith("91"):
         digits = digits[2:]
-    if len(digits) == 10 and digits[0] in ("6", "7", "8", "9"):
+    if len(digits) == 10 and digits[0] in ("1", "2", "3", "4", "5", "6", "7", "8", "9"):
         return digits
     return None
 
@@ -122,7 +140,7 @@ def format_results(num: str, results: list, elapsed: float) -> str:
 def send_welcome(message):
     bot.reply_to(
         message,
-        "👋 <b>Welcome!</b>\nKoi bhi 10-digit Indian mobile number bhejein (6, 7, 8, ya 9 se shuru hone wala)."
+        "👋 <b>Welcome!</b>\nKoi bhi 10-digit mobile number bhejein (1 se 9 tak kisi bhi series ka)."
     )
 
 @bot.message_handler(commands=["clearcache"])
@@ -148,7 +166,7 @@ def handle_search(message):
             reply_text = f"❌ <code>{num}</code> ka koi record nahi mila <i>({elapsed:.2f}s)</i>."
         bot.edit_message_text(reply_text, chat_id=message.chat.id, message_id=wait_msg.message_id)
     except Exception as e:
-        bot.edit_message_text(f"⚠️ Error: {html.escape(str(e))}", chat_id=message.chat.id, message_id=wait_msg.message_id)
+        bot.edit_message_text(f"⚠️ {html.escape(str(e))}", chat_id=message.chat.id, message_id=wait_msg.message_id)
 
 # --- FLASK KEEP-ALIVE ---
 app = Flask(__name__)
@@ -162,5 +180,5 @@ def run_web():
 
 if __name__ == "__main__":
     threading.Thread(target=run_web, daemon=True).start()
-    print("🤖 Bot started with 2x Hugging Face + DuckDB...", flush=True)
+    print("🤖 Bot started with all series (10s-90s)...", flush=True)
     bot.infinity_polling(timeout=30, long_polling_timeout=25)
