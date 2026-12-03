@@ -1,5 +1,6 @@
 import os
 import re
+import gc
 import html
 import time
 import threading
@@ -17,33 +18,50 @@ HF_USER_2  = os.environ.get("HF_USER_2")
 PORT       = int(os.environ.get("PORT", 10000))
 
 bot = telebot.TeleBot(BOT_TOKEN, parse_mode="HTML")
+os.makedirs("/tmp/duck_bot_tmp", exist_ok=True)
+search_lock = threading.Lock()
 
-# --- DUCKDB SETUP (2 Accounts with SCOPE) ---
-con = duckdb.connect()
-con.execute("INSTALL httpfs; LOAD httpfs;")
+# --- ONE-TIME EXTENSION INSTALL ON STARTUP ---
+_boot_con = duckdb.connect(":memory:")
+_boot_con.execute("INSTALL httpfs;")
+_boot_con.close()
+del _boot_con
+gc.collect()
 
-if HF_TOKEN and HF_USER:
-    con.execute(f"""
-        CREATE OR REPLACE SECRET hf_secret_1 (
-            TYPE HUGGINGFACE,
-            TOKEN '{HF_TOKEN}',
-            SCOPE 'hf://datasets/{HF_USER}'
-        );
-    """)
+def query_parquet_low_ram(url: str, owner: str, token: str, clean_num: str):
+    with search_lock:
+        local_con = duckdb.connect(":memory:")
+        try:
+            local_con.execute("LOAD httpfs;")
+            local_con.execute("SET memory_limit='150MB';")
+            local_con.execute("SET temp_directory='/tmp/duck_bot_tmp';")
+            local_con.execute("SET threads=1;")
+            local_con.execute("SET preserve_insertion_order=false;")
+            local_con.execute("SET enable_object_cache=false;")
 
-if HF_TOKEN_2 and HF_USER_2:
-    con.execute(f"""
-        CREATE OR REPLACE SECRET hf_secret_2 (
-            TYPE HUGGINGFACE,
-            TOKEN '{HF_TOKEN_2}',
-            SCOPE 'hf://datasets/{HF_USER_2}'
-        );
-    """)
+            if token and owner:
+                local_con.execute(f"""
+                    CREATE SECRET hf_sec (
+                        TYPE HUGGINGFACE,
+                        TOKEN '{token}',
+                        SCOPE 'hf://datasets/{owner}'
+                    );
+                """)
 
-con.execute("SET threads=2;")
+            cur = local_con.cursor()
+            cur.execute(
+                f"SELECT * FROM read_parquet('{url}') WHERE mobile IN (?, ?) LIMIT 5",
+                [clean_num, "91" + clean_num]
+            )
+            cols = [desc[0] for desc in cur.description]
+            rows = cur.fetchall()
+            return cols, rows
+        finally:
+            local_con.close()
+            gc.collect()
 
-# --- FAST CACHED SEARCH ---
-@lru_cache(maxsize=2000)
+# --- LOW-RAM CACHED SEARCH ---
+@lru_cache(maxsize=500)
 def search_mobile(clean_num: str):
     d  = clean_num[0]
     p3 = clean_num[:3]
@@ -51,35 +69,28 @@ def search_mobile(clean_num: str):
 
     is_acc2 = d in ("1", "2", "3", "4", "5", "9")
     owner   = HF_USER_2 if is_acc2 else HF_USER
+    token   = HF_TOKEN_2 if is_acc2 else HF_TOKEN
     if not owner:
-        raise RuntimeError(f"Render Environment mein {'HF_USER_2' if is_acc2 else 'HF_USER'} set nahi hai!")
+        raise RuntimeError(f"Render Environment mein {'HF_USER_2' if is_acc2 else 'HF_USER'} set nahi hai.")
 
     repo = f"hf://datasets/{owner}/db-{d}0s"
     last_error = None
 
-    cur = con.cursor()
     for prefix in (p3, p2):
         url = f"{repo}/{prefix}.parquet"
         try:
-            cur.execute(
-                f"SELECT * FROM read_parquet('{url}') WHERE mobile IN (?, ?) LIMIT 5",
-                [clean_num, "91" + clean_num]
-            )
-            cols = [desc[0] for desc in cur.description]
-            rows = cur.fetchall()
+            cols, rows = query_parquet_low_ram(url, owner, token, clean_num)
             if rows:
-                return [dict(zip(cols, r)) for r in rows]
+                return tuple(tuple(dict(zip(cols, r)).items()) for r in rows)
             last_error = None
         except Exception as e:
             last_error = str(e)
             continue
 
-    if last_error:
-        if "401" in last_error or "403" in last_error:
-            raise RuntimeError(f"HF Token invalid/expired hai ({owner}) — Render Environment update karein.")
-        if "404" in last_error:
-            raise RuntimeError(f"File {p3}.parquet {owner}/db-{d}0s mein nahi mili.")
-    return []
+    if last_error and ("401" in last_error or "403" in last_error):
+        raise RuntimeError(f"HF Token invalid/expired hai ({owner}) — Render Environment update karein.")
+
+    return ()
 
 def clean_number(text: str):
     digits = re.sub(r"[^0-9]", "", text)
@@ -96,7 +107,7 @@ def clean_val(val, is_address=False) -> str:
         s = re.sub(r"\s*,\s*", ", ", s).strip(", ")
     return html.escape(s)
 
-def format_results(num: str, results: list, elapsed: float) -> str:
+def format_results(num: str, results: tuple, elapsed: float) -> str:
     FIELD_MAP = [
         ("mobile",  "📱 Mobile"),
         ("name",    "👤 Name"),
@@ -111,7 +122,8 @@ def format_results(num: str, results: list, elapsed: float) -> str:
 
     lines = [f"🔍 <b>Search Result:</b> <code>{num}</code> <i>({elapsed:.2f}s)</i>\n"]
 
-    for idx, row in enumerate(results, 1):
+    for idx, row_items in enumerate(results, 1):
+        row = dict(row_items)
         lines.append(f"<b>━━━ Record #{idx} ━━━</b>")
         shown = set()
 
@@ -146,7 +158,8 @@ def send_welcome(message):
 @bot.message_handler(commands=["clearcache"])
 def clear_cache(message):
     search_mobile.cache_clear()
-    bot.reply_to(message, "✅ Cache clear ho gaya!")
+    gc.collect()
+    bot.reply_to(message, "✅ Cache aur memory clear ho gayi!")
 
 @bot.message_handler(func=lambda m: True)
 def handle_search(message):
@@ -180,5 +193,5 @@ def run_web():
 
 if __name__ == "__main__":
     threading.Thread(target=run_web, daemon=True).start()
-    print("🤖 Bot started with all series (10s-90s)...", flush=True)
+    print("🤖 Low-RAM Bot started...", flush=True)
     bot.infinity_polling(timeout=30, long_polling_timeout=25)
